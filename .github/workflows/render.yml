@@ -8,9 +8,19 @@ on:
       scene_code:     { required: true,  type: string }
       audio_url:      { required: false, type: string }
       audio_name:     { required: false, type: string }
-      notion_page_id: { required: false, type: string }
+      video_placeholder: { required: false, type: string }
       notion_prop:    { required: false, type: string }
       attempt:        { required: false, type: string, default: '1' }
+      yt_placeholder: { required: false, type: string }
+
+# ══════════════════════════════════════════════════════════════
+#  ТУМБЛЕР ЗАГРУЗКИ НА YOUTUBE:  "on" — грузить,  "off" — пропускать
+# ══════════════════════════════════════════════════════════════
+env:
+  YT_UPLOAD:  "on"
+  YT_PRIVACY: "unlisted"   # unlisted / private / public (у непроверенного API-проекта YouTube всё равно сделает private)
+  YT_CATEGORY: "27"        # 27 = Образование
+  YT_FOR_KIDS: "false"     # true, если контент ориентирован на детей до 13 лет (влияет на комментарии и рекламу)
 
 jobs:
   render:
@@ -235,25 +245,104 @@ jobs:
           echo "VIDEO_URL=https://drive.google.com/uc?export=download&id=$FILE_ID" >> $GITHUB_ENV
           echo "Загружено: https://drive.google.com/file/d/$FILE_ID/view"
 
+      # ── Загрузка на YouTube: никогда не роняет рендер ──
+      # Итог пишется в YT_STATUS: ok / failed (если шаг выключен — колбэк отправит "off").
+      - name: Загрузить на YouTube
+        if: env.YT_UPLOAD == 'on'
+        continue-on-error: true
+        timeout-minutes: 20
+        working-directory: /tmp/work
+        env:
+          CLIENT_ID:     ${{ secrets.YT_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          TITLE:         ${{ inputs.title }}
+        run: |
+          set +e
+          fail() {
+            echo "::warning::YouTube: $1"
+            echo "YT_STATUS=failed" >> $GITHUB_ENV
+            # одной строкой, без переносов — чтобы не сломать GITHUB_ENV
+            echo "YT_ERROR=$(printf '%s' "$1" | tr '\r\n' '  ' | head -c 500)" >> $GITHUB_ENV
+            exit 0
+          }
+
+          # 1. Access token
+          curl -sS -X POST https://oauth2.googleapis.com/token \
+            -d "client_id=$CLIENT_ID" \
+            -d "client_secret=$CLIENT_SECRET" \
+            -d "refresh_token=$REFRESH_TOKEN" \
+            -d "grant_type=refresh_token" > yt_token.json
+          TOKEN=$(python3 -c "import json;print(json.load(open('yt_token.json')).get('access_token',''))" 2>/dev/null)
+          [ -z "$TOKEN" ] && fail "OAuth не сработал: $(head -c 300 yt_token.json)"
+          echo "::add-mask::$TOKEN"
+
+          # 2. Метаданные видео
+          python3 - <<'PY' > yt_meta.json
+          import json, os, re
+          title = re.sub(r'[<>]', '', os.environ['TITLE'])[:100] or 'Видео'
+          print(json.dumps({
+            'snippet': {'title': title, 'description': title, 'categoryId': os.environ['YT_CATEGORY']},
+            'status':  {'privacyStatus': os.environ['YT_PRIVACY'],
+                        'selfDeclaredMadeForKids': os.environ['YT_FOR_KIDS'] == 'true'}
+          }, ensure_ascii=False))
+          PY
+
+          # 3. Открываем resumable-сессию
+          SIZE=$(stat -c%s "$VIDEO")
+          curl -sS -X POST \
+            "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status" \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json; charset=UTF-8" \
+            -H "X-Upload-Content-Type: video/mp4" \
+            -H "X-Upload-Content-Length: $SIZE" \
+            --data-binary @yt_meta.json \
+            -D yt_init_headers.txt -o yt_init_body.txt
+          LOCATION=$(grep -i '^location:' yt_init_headers.txt | sed 's/^[Ll]ocation: *//' | tr -d '\r\n')
+          [ -z "$LOCATION" ] && fail "YouTube не открыл сессию: $(head -c 400 yt_init_body.txt)"
+
+          # 4. Заливаем файл
+          curl -sS -X PUT "$LOCATION" \
+            -H "Content-Type: video/mp4" \
+            --upload-file "$VIDEO" \
+            --retry 3 --retry-delay 10 --retry-all-errors \
+            --max-time 1000 > yt_upload.json
+
+          YT_ID=$(python3 -c "import json;print(json.load(open('yt_upload.json')).get('id',''))" 2>/dev/null)
+          [ -z "$YT_ID" ] && fail "Загрузка не вернула id: $(head -c 400 yt_upload.json)"
+
+          PRIV=$(python3 -c "import json;print(json.load(open('yt_upload.json')).get('status',{}).get('privacyStatus',''))" 2>/dev/null)
+          echo "YT_STATUS=ok" >> $GITHUB_ENV
+          echo "YT_ID=$YT_ID" >> $GITHUB_ENV
+          echo "YT_URL=https://youtu.be/$YT_ID" >> $GITHUB_ENV
+          echo "YouTube: https://youtu.be/$YT_ID (доступ: $PRIV)"
+
       - name: Колбэк — успех
         id: cb_ok
         env:
           JOB_ID:  ${{ inputs.job_id }}
           TITLE:   ${{ inputs.title }}
-          NPAGE:   ${{ inputs.notion_page_id }}
+          NPAGE:   ${{ inputs.video_placeholder }}
           NPROP:   ${{ inputs.notion_prop }}
           ATTEMPT: ${{ inputs.attempt }}
+          YT_PH:   ${{ inputs.yt_placeholder }}
         run: |
+          # Если шаг YouTube выключен или не дошёл до конца — поля уходят пустыми, yt_status = off
           curl -sS --fail-with-body -X POST "${{ secrets.N8N_WEBHOOK_URL }}" \
             --retry 3 --retry-delay 10 --retry-all-errors \
             -F "status=ok" \
             -F "job_id=$JOB_ID" \
             -F "title=$TITLE" \
-            -F "notion_page_id=$NPAGE" \
+            -F "video_placeholder=$NPAGE" \
             -F "notion_prop=$NPROP" \
             -F "attempt=$ATTEMPT" \
             -F "video_url=$VIDEO_URL" \
-            -F "file_id=$FILE_ID"
+            -F "file_id=$FILE_ID" \
+            -F "yt_placeholder=$YT_PH" \
+            -F "yt_status=${YT_STATUS:-off}" \
+            -F "yt_url=${YT_URL:-}" \
+            -F "yt_id=${YT_ID:-}" \
+            -F "yt_error=${YT_ERROR:-}"
 
       - name: Колбэк — провал
         if: failure() && steps.cb_ok.outcome != 'failure'
@@ -261,9 +350,10 @@ jobs:
         env:
           JOB_ID:  ${{ inputs.job_id }}
           TITLE:   ${{ inputs.title }}
-          NPAGE:   ${{ inputs.notion_page_id }}
+          NPAGE:   ${{ inputs.video_placeholder }}
           NPROP:   ${{ inputs.notion_prop }}
           ATTEMPT: ${{ inputs.attempt }}
+          YT_PH:   ${{ inputs.yt_placeholder }}
         run: |
           [ -f error.txt ] || echo "Падение на раннем шаге — смотри лог запуска" > error.txt
           echo "--- отправляем такой traceback ---"
@@ -272,8 +362,11 @@ jobs:
             -F "status=failed" \
             -F "job_id=$JOB_ID" \
             -F "title=$TITLE" \
-            -F "notion_page_id=$NPAGE" \
+            -F "video_placeholder=$NPAGE" \
             -F "notion_prop=$NPROP" \
             -F "attempt=$ATTEMPT" \
+            -F "yt_placeholder=$YT_PH" \
+            -F "yt_status=off" \
+            -F "yt_url=" \
             -F "log_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             -F "traceback=<error.txt"
