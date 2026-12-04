@@ -248,7 +248,7 @@ jobs:
       # ── Загрузка на YouTube: никогда не роняет рендер ──
       # Итог пишется в YT_STATUS: ok / failed (если шаг выключен — колбэк отправит "off").
       - name: Загрузить на YouTube
-        if: env.YT_UPLOAD == 'on'
+        if: env.YT_UPLOAD == 'off'
         continue-on-error: true
         timeout-minutes: 20
         working-directory: /tmp/work
