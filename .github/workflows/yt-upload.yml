@@ -1,0 +1,36 @@
+name: YouTube upload
+run-name: YouTube · ${{ inputs.lesson }}
+
+# Запускает n8n («Create Final Prompt», узел «YouTube: запустить GitHub»).
+# Берёт готовые mp4 с Drive, грузит на YouTube через свой Google-проект (секреты YT_*)
+# и отправляет ссылки обратно в n8n — в resume-URL узла «YouTube: ждать GitHub».
+on:
+  workflow_dispatch:
+    inputs:
+      items:        { required: true,  type: string }   # JSON: [{number, drive_id, title, description, lang}]
+      callback_url: { required: true,  type: string }   # $execution.resumeUrl из n8n
+      lesson:       { required: false, type: string, default: '' }
+
+env:
+  YT_PRIVACY:  "unlisted"   # unlisted / private / public
+  YT_CATEGORY: "27"         # 27 = Образование
+  YT_FOR_KIDS: "false"
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Загрузить на YouTube и ответить n8n
+        env:
+          CLIENT_ID:     ${{ secrets.YT_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          ITEMS:         ${{ inputs.items }}
+          CALLBACK_URL:  ${{ inputs.callback_url }}
+          RUN_URL:       ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/yt_upload.py
